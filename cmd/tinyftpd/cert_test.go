@@ -107,6 +107,15 @@ func TestSelfSign(t *testing.T) {
 	}
 }
 
+func TestSelfSignPathsAreAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	certPath, keyPath, _, err := selfSign(".")
+	must(t, err)
+	if !filepath.IsAbs(certPath) || !filepath.IsAbs(keyPath) {
+		t.Errorf("relative paths %q, %q", certPath, keyPath)
+	}
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
