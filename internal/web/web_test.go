@@ -215,6 +215,15 @@ func TestChanges(t *testing.T) {
 		t.Errorf("renaming two things got %d", res.StatusCode)
 	}
 
+	// Renaming doesn't replace another file.
+	must(t, os.WriteFile(filepath.Join(root, "precious.txt"), []byte("precious"), 0o644))
+	if res, page := post("rw", "rename", "name", "renamed.txt", "to", "precious.txt"); res.StatusCode != 400 || !strings.Contains(page, "already exists") {
+		t.Errorf("renaming over a file got %d:\n%s", res.StatusCode, page)
+	}
+	if got, _ := os.ReadFile(filepath.Join(root, "precious.txt")); string(got) != "precious" || !exists("renamed.txt") {
+		t.Errorf("renaming over a file left %q", got)
+	}
+
 	// Another site can't make a logged-in browser change files.
 	crossSite := http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "Sec-Fetch-Site": {"cross-site"}}
 	if res, _ := do(t, "POST", base+"/?action=mkdir", "rw", strings.NewReader("folder=evil"), crossSite); res.StatusCode != 403 {
