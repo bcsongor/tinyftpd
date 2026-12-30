@@ -7,12 +7,12 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
-	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -41,13 +41,14 @@ type Server struct {
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 
-	loggedIn atomic.Int64  // users counting towards MaxConns
-	waiting  netCounts     // connections yet to log in
-	throttle jail.Throttle // slows password guessing
+	loggedIn atomic.Int64   // users counting towards MaxConns
+	waiting  jail.NetCounts // connections yet to log in
+	throttle jail.Throttle  // slows password guessing
 }
 
 // Serve accepts connections on ln until ctx is cancelled, then closes all
-// sessions and returns nil.
+// sessions and returns nil. Failing to accept one, such as when out of file
+// descriptors, is retried, since closing other connections can fix it.
 func (srv *Server) Serve(ctx context.Context, ln net.Listener) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -55,14 +56,28 @@ func (srv *Server) Serve(ctx context.Context, ln net.Listener) error {
 	defer cancel()
 	context.AfterFunc(ctx, func() { ln.Close() })
 
+	var delay time.Duration
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
+		if ctx.Err() != nil {
+			if err == nil {
+				conn.Close()
 			}
+			return nil
+		}
+		if errors.Is(err, net.ErrClosed) {
 			return err
 		}
+		if err != nil {
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			srv.logger().Warn("can't accept a connection, retrying", "err", err, "in", delay)
+			select {
+			case <-ctx.Done():
+			case <-time.After(delay):
+			}
+			continue
+		}
+		delay = 0
 		wg.Go(func() { srv.handle(ctx, conn) })
 	}
 }
@@ -78,34 +93,6 @@ var (
 	idleTimeout  = 5 * time.Minute
 )
 
-// netCounts counts connections per network, as from jail.Network.
-type netCounts struct {
-	mu sync.Mutex
-	m  map[netip.Prefix]int
-}
-
-// add counts one more for network, unless it's already at limit.
-func (c *netCounts) add(network netip.Prefix, limit int) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m[network] >= limit {
-		return false
-	}
-	if c.m == nil {
-		c.m = map[netip.Prefix]int{}
-	}
-	c.m[network]++
-	return true
-}
-
-func (c *netCounts) done(network netip.Prefix) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m[network]--; c.m[network] <= 0 {
-		delete(c.m, network)
-	}
-}
-
 func (srv *Server) logger() *slog.Logger { return cmp.Or(srv.Logger, slog.Default()) }
 
 // handle serves one connection.
@@ -115,7 +102,8 @@ func (srv *Server) handle(ctx context.Context, conn net.Conn) {
 
 	log := srv.logger().With("remote", conn.RemoteAddr().String())
 	network := jail.Network(conn.RemoteAddr().String())
-	if !srv.waiting.add(network, maxPending) {
+	if srv.waiting.Add(network) > maxPending {
+		srv.waiting.Done(network)
 		log.Warn("refused, too many connections waiting to log in")
 		conn.SetWriteDeadline(time.Now().Add(time.Second))
 		io.WriteString(conn, "421 Too many connections from your IP address\r\n")
@@ -131,7 +119,7 @@ func (srv *Server) handle(ctx context.Context, conn net.Conn) {
 	s := &session{srv: srv, ctx: ctx, conn: conn, dir: "/", hashAlgo: "SHA-256", log: log}
 	s.loginDone = sync.OnceFunc(func() {
 		timer.Stop()
-		srv.waiting.done(network)
+		srv.waiting.Done(network)
 	})
 	defer s.loginDone()
 	defer s.close()

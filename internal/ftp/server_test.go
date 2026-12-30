@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -635,6 +636,32 @@ func TestPendingLimit(t *testing.T) {
 	expect(t, first, "USER rw", 331)
 	expect(t, first, "PASS pw", 230)
 	dial(220)
+}
+
+// flakyListener fails its first Accept, like one out of file descriptors.
+type flakyListener struct {
+	net.Listener
+	failed bool
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if !l.failed {
+		l.failed = true
+		return nil, errors.New("too many open files")
+	}
+	return l.Listener.Accept()
+}
+
+func TestAcceptErrorIsRetried(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	srv := &Server{Logger: slog.New(slog.DiscardHandler)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, &flakyListener{Listener: ln}) }()
+	connect(t, ln.Addr().String())
+	cancel()
+	must(t, <-done)
 }
 
 // connect reads the banner of a fresh connection.

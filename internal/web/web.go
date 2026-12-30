@@ -58,6 +58,11 @@ var icons = func() map[string][]byte {
 // readTimeout is how long a client has to send a request, body included.
 var readTimeout = 30 * time.Second
 
+// maxConns caps one network's open connections, so it can't use up the file
+// descriptors that FTP needs too. It leaves room for an office behind one
+// address, at six or so connections per browser.
+var maxConns = 256
+
 // Server serves the web file browser. Auth is required.
 type Server struct {
 	Auth jail.Auth
@@ -66,6 +71,7 @@ type Server struct {
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 
+	conns    jail.NetCounts
 	logins   loginCache
 	throttle jail.Throttle // slows password guessing
 }
@@ -81,6 +87,7 @@ func (srv *Server) Serve(ctx context.Context, ln net.Listener) error {
 		// write timeout: downloads can be long.
 		ReadTimeout: readTimeout,
 		IdleTimeout: 2 * time.Minute,
+		ConnState:   srv.countConn,
 		ErrorLog:    slog.NewLogLogger(srv.logger().Handler(), slog.LevelWarn),
 	}
 	context.AfterFunc(ctx, func() { hs.Close() })
@@ -94,6 +101,20 @@ func (srv *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return nil
 	}
 	return err
+}
+
+// countConn closes new connections from a network that has maxConns already.
+func (srv *Server) countConn(conn net.Conn, state http.ConnState) {
+	remote := conn.RemoteAddr().String()
+	switch state {
+	case http.StateNew:
+		if srv.conns.Add(jail.Network(remote)) > maxConns {
+			srv.logger().Warn("web connection refused, too many from this network", "remote", remote)
+			conn.Close()
+		}
+	case http.StateClosed: // follows for refused ones too
+		srv.conns.Done(jail.Network(remote))
+	}
 }
 
 // Handler returns the server's HTTP handler. State-changing requests from
