@@ -228,18 +228,23 @@ func (s *session) epsv(string) {
 
 func (s *session) list(arg string) {
 	now := time.Now()
-	s.sendListing(arg, func(fi fs.FileInfo) string { return longEntry(fi, now) })
+	s.sendListing(withoutFlags(arg), func(fi fs.FileInfo) string { return longEntry(fi, now) })
 }
 
 func (s *session) nlst(arg string) {
-	s.sendListing(arg, func(fi fs.FileInfo) string { return fi.Name() + "\r\n" })
+	s.sendListing(withoutFlags(arg), func(fi fs.FileInfo) string { return fi.Name() + "\r\n" })
 }
 
-func (s *session) sendListing(arg string, format func(fs.FileInfo) string) {
-	// Clients send ls flags like "-la"; we always list everything.
+// withoutFlags drops the ls flags, like "-la", that clients send with LIST
+// and NLST. We always list everything.
+func withoutFlags(arg string) string {
 	for strings.HasPrefix(arg, "-") {
 		_, arg, _ = strings.Cut(arg, " ")
 	}
+	return arg
+}
+
+func (s *session) sendListing(arg string, format func(fs.FileInfo) string) {
 	_, rel := s.resolve(arg)
 	infos, err := s.readDir(rel)
 	if err != nil {

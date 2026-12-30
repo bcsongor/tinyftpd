@@ -664,6 +664,18 @@ func TestAcceptErrorIsRetried(t *testing.T) {
 	must(t, <-done)
 }
 
+// Only LIST and NLST take ls flags, so MLSD must list the folder "-x".
+func TestListDashFolder(t *testing.T) {
+	addr, root := start(t)
+	must(t, os.Mkdir(filepath.Join(root, "-x"), 0o755))
+	must(t, os.WriteFile(filepath.Join(root, "-x", "inner"), nil, 0o644))
+	entries, err := login(t, addr, "rw").List("-x")
+	must(t, err)
+	if len(entries) != 1 || entries[0].Name != "inner" {
+		t.Errorf("listed %+v", entries)
+	}
+}
+
 // connect reads the banner of a fresh connection.
 func connect(t *testing.T, addr string) string {
 	t.Helper()
