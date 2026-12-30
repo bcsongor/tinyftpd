@@ -2,9 +2,11 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"tinyftpd/internal/jail"
 )
@@ -251,6 +254,53 @@ func TestFailedUploadKeepsFile(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(root, ".*")); len(left) > 0 {
 		t.Errorf("temporary files left: %v", left)
+	}
+}
+
+func TestConnectionLimit(t *testing.T) {
+	old := maxConns
+	maxConns = 2
+	t.Cleanup(func() { maxConns = old })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	srv := &Server{Logger: slog.New(slog.DiscardHandler)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- srv.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+
+	served := func() (net.Conn, bool) {
+		c, err := net.Dial("tcp", ln.Addr().String())
+		must(t, err)
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		io.WriteString(c, "GET /.tiny-ftpd/icons/app HTTP/1.1\r\nHost: x\r\n\r\n")
+		_, err = c.Read(make([]byte, 1))
+		return c, err == nil
+	}
+	first, ok := served()
+	if _, ok2 := served(); !ok || !ok2 {
+		t.Fatal("refused below the limit")
+	}
+	if _, ok := served(); ok {
+		t.Error("served past the limit")
+	}
+
+	// Closing one frees a place.
+	first.Close()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, ok := served(); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("place never freed up")
+		}
 	}
 }
 
