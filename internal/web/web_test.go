@@ -27,10 +27,9 @@ func start(t *testing.T) (string, string, *logBuffer) {
 	root := t.TempDir()
 	srv := &Server{
 		Auth: func(user, password string) (jail.Account, bool) {
-			if password != "pw" || (user != "rw" && user != "ro") {
-				return jail.Account{}, false
-			}
-			return jail.Account{Root: root, ReadOnly: user == "ro"}, true
+			// The account comes back even when the login fails, as it does
+			// from the real one, so ignoring ok would let anyone in.
+			return jail.Account{Root: root, ReadOnly: user == "ro"}, password == "pw" && (user == "rw" || user == "ro")
 		},
 	}
 	log := &logBuffer{}
@@ -98,8 +97,11 @@ func TestBrowse(t *testing.T) {
 			t.Fatalf("listing (%d) lacks %q:\n%s", res.StatusCode, want, page)
 		}
 	}
-	if strings.Contains(page, `name="name"`) || strings.Contains(page, "Upload files") {
-		t.Error("read-only user can select or upload")
+	_, writable := do(t, "GET", base+"/", "rw", nil, nil)
+	for _, control := range []string{`name="name"`, `id="upload"`} {
+		if strings.Contains(page, control) || !strings.Contains(writable, control) {
+			t.Errorf("want %s for users who can write, and only them", control)
+		}
 	}
 	// Our own script and uploads with progress are allowed; nothing else.
 	if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "connect-src 'self'") {
@@ -122,11 +124,10 @@ func TestBrowse(t *testing.T) {
 		t.Error("?download doesn't download")
 	}
 
-	// Paths can't climb out of the jail.
-	for _, p := range []string{"/../secret.txt", "/..%2fsecret.txt", "/photos/../../secret.txt"} {
-		if res, body := do(t, "GET", base+p, "ro", nil, nil); res.StatusCode == 200 && body == "secret" {
-			t.Errorf("%s escaped the jail", p)
-		}
+	// Paths can't climb out of the jail. net/http cleans a plain ".." before
+	// it gets to us, but not an escaped slash.
+	if res, _ := do(t, "GET", base+"/..%2fsecret.txt", "ro", nil, nil); res.StatusCode != 404 {
+		t.Errorf("path out of the jail got %d", res.StatusCode)
 	}
 
 	if res, _ := do(t, "GET", base+"/.tiny-ftpd/icons/folder", "", nil, nil); res.StatusCode != 200 || res.Header.Get("Content-Type") != "image/png" {
