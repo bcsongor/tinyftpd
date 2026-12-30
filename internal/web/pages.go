@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"math/rand/v2"
 	"mime"
@@ -384,7 +385,7 @@ func (q *request) post(abs, rel string) {
 		if err == nil {
 			var dest string
 			if _, dest, err = child(abs, to); err == nil {
-				err = q.root.Rename(from, dest)
+				err = q.rename(from, dest)
 			}
 		}
 		q.finish(q.logged(err, "web rename", "from", joined(abs, names[0]), "to", joined(abs, to)), back)
@@ -422,6 +423,23 @@ func (q *request) post(abs, rel string) {
 	default:
 		q.finish(fmt.Errorf("unknown action %q", action), back)
 	}
+}
+
+// rename moves from to dest, refusing to replace another file. Finding the
+// same file at dest is fine: that's changing the case of a name on a
+// case-insensitive filesystem.
+func (q *request) rename(from, dest string) error {
+	src, err := q.root.Lstat(from)
+	if err != nil {
+		return err
+	}
+	switch existing, err := q.root.Lstat(dest); {
+	case err == nil && !os.SameFile(src, existing):
+		return fmt.Errorf("%q already exists", path.Base(dest))
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return err
+	}
+	return q.root.Rename(from, dest)
 }
 
 // finish goes back to the folder, or explains what went wrong.
