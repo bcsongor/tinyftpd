@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -60,6 +61,28 @@ func TestSetUser(t *testing.T) {
 	// bcrypt would accept "pw" repeated with NULs between copies.
 	if _, ok := c.authenticate("b", "pw\x00pw"); ok {
 		t.Error("accepted a NUL variant of the password")
+	}
+}
+
+// The server may run as another user that reads the config through its group.
+func TestSaveKeepsMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows uses ACLs")
+	}
+	path := filepath.Join(t.TempDir(), "tinyftpd.json")
+	mode := func() os.FileMode {
+		fi, err := os.Stat(path)
+		must(t, err)
+		return fi.Mode().Perm()
+	}
+	must(t, Config{}.save(path))
+	if got := mode(); got != 0o600 {
+		t.Errorf("new config has mode %v, want 600", got)
+	}
+	must(t, os.Chmod(path, 0o640))
+	must(t, Config{}.save(path))
+	if got := mode(); got != 0o640 {
+		t.Errorf("saved config has mode %v, want 640", got)
 	}
 }
 

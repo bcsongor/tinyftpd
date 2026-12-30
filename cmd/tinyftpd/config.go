@@ -161,18 +161,25 @@ func (c Config) tlsConfig() (*tls.Config, error) {
 }
 
 // save writes the config atomically, so a login reading it mid-save never
-// sees a partial file.
+// sees a partial file. An existing file keeps its permissions, as the server
+// may run as another user and read it through its group.
 func (c Config) save(path string) error {
 	b, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeFile(path, append(b, '\n'), 0o600)
+	mode := os.FileMode(0o600)
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		mode = fi.Mode().Perm()
+	}
+	return writeFile(path, append(b, '\n'), mode)
 }
 
 // writeFile replaces path with data via a temporary file renamed over it. A
 // crash leaves the old file intact, a symlink at path is replaced rather than
 // followed, and the data is never readable with looser permissions than mode.
+// A replaced file keeps its owner, so running a command with sudo doesn't
+// lock out a server running as another user.
 func writeFile(path string, data []byte, mode os.FileMode) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*") // mode 0600
 	if err != nil {
@@ -180,6 +187,9 @@ func writeFile(path string, data []byte, mode os.FileMode) error {
 	}
 	defer os.Remove(tmp.Name()) // no-op after a successful rename
 	_, err = tmp.Write(data)
+	if err == nil {
+		err = keepOwner(tmp, path)
+	}
 	if err == nil {
 		err = tmp.Chmod(mode)
 	}
