@@ -16,55 +16,92 @@ const (
 
 // Throttle slows password guessing. The zero value is ready to use.
 type Throttle struct {
-	mu    sync.Mutex
-	m     map[netip.Prefix]failures
-	swept time.Time
+	mu      sync.Mutex
+	settled *sync.Cond // a login finished
+	m       map[netip.Prefix]*attempts
+	swept   time.Time
 }
 
-type failures struct {
-	n     int
-	since time.Time
+// attempts are a network's recent logins.
+type attempts struct {
+	pending int // being checked now
+	failed  int
+	since   time.Time // the first of the failures
 }
+
+func (a *attempts) expired(now time.Time) bool { return now.Sub(a.since) > failureWindow }
 
 // Check runs auth for a login from remote, a "host:port" address, unless its
 // network has failed too often lately. A failure takes a second, which also
 // slows guessing over a single connection.
 func (t *Throttle) Check(auth Auth, remote, user, password string) (Account, bool) {
 	network := Network(remote)
-	if t.allow(network) {
-		if acct, ok := auth(user, password); ok {
+	if t.begin(network) {
+		acct, ok := auth(user, password)
+		t.end(network, ok)
+		if ok {
 			return acct, true
 		}
-		t.fail(network)
 	}
 	time.Sleep(time.Second)
 	return Account{}, false
 }
 
-func (t *Throttle) allow(network netip.Prefix) bool {
+// begin reports whether a login from network may be checked. Logins being
+// checked count as failures until they end, so sending many at once doesn't
+// get around the limit. The rest wait rather than fail, as browsers send
+// many requests at once with the right password.
+func (t *Throttle) begin(network netip.Prefix) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	f := t.m[network]
-	return f.n < maxFailures || time.Since(f.since) > failureWindow
+	if t.m == nil {
+		t.m = map[netip.Prefix]*attempts{}
+		t.settled = sync.NewCond(&t.mu)
+	}
+	t.sweep()
+	for {
+		a := t.m[network]
+		if a == nil {
+			a = &attempts{}
+			t.m[network] = a
+		}
+		if a.expired(time.Now()) {
+			a.failed = 0
+		}
+		if a.failed >= maxFailures {
+			return false
+		}
+		if a.failed+a.pending < maxFailures {
+			a.pending++
+			return true
+		}
+		t.settled.Wait()
+	}
 }
 
-func (t *Throttle) fail(network netip.Prefix) {
-	now := time.Now()
+// end records the result of a login that begin allowed.
+func (t *Throttle) end(network netip.Prefix, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if now.Sub(t.swept) > failureWindow {
-		maps.DeleteFunc(t.m, func(_ netip.Prefix, f failures) bool { return now.Sub(f.since) > failureWindow })
-		t.swept = now
+	a := t.m[network]
+	a.pending--
+	if !ok {
+		if now := time.Now(); a.expired(now) {
+			a.failed, a.since = 0, now
+		}
+		a.failed++
 	}
-	if t.m == nil {
-		t.m = map[netip.Prefix]failures{}
+	t.settled.Broadcast()
+}
+
+// sweep forgets networks without recent failures, once per failureWindow.
+func (t *Throttle) sweep() {
+	now := time.Now()
+	if now.Sub(t.swept) <= failureWindow {
+		return
 	}
-	f := t.m[network]
-	if now.Sub(f.since) > failureWindow {
-		f = failures{since: now}
-	}
-	f.n++
-	t.m[network] = f
+	maps.DeleteFunc(t.m, func(_ netip.Prefix, a *attempts) bool { return a.pending == 0 && a.expired(now) })
+	t.swept = now
 }
 
 // Network returns the network a "host:port" address counts as for limits:
