@@ -31,7 +31,11 @@ const selfSignedDays = 825
 // selfSign writes a new self-signed certificate and key into dir, valid for
 // this machine's hostname and addresses. It returns the file paths and the
 // certificate itself, whose fingerprint clients show when asked to trust it.
+// The paths are absolute, so the server can start from any folder.
 func selfSign(dir string) (certPath, keyPath string, cert *x509.Certificate, err error) {
+	if dir, err = filepath.Abs(dir); err != nil {
+		return "", "", nil, err
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", "", nil, err
