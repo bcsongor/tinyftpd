@@ -110,6 +110,8 @@ Tiny-FTPd keeps its settings in `tinyftpd.json`, next to the binary. User change
 
 To turn on FTPS with a self-signed certificate, run `tinyftpd tls self-signed`, or click **Generate self-signed** in Settings. In your FTP client, choose explicit FTP over TLS, or use an `ftpes://` URL.
 
+Data connections must reuse the TLS session of the control connection, so nobody else can take over a transfer. FileZilla, WinSCP, and `curl` do this. Python's `ftplib` doesn't, and gets a `522` error.
+
 ## Build from source
 
 You need Go 1.26 or newer.
