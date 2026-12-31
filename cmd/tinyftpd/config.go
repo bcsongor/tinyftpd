@@ -74,6 +74,23 @@ func loadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
+// updateConfig applies change to the config at path, saves it and returns it.
+// It reads the file again rather than take a Config, as one loaded earlier
+// would undo what another command or a text editor has saved since.
+func updateConfig(path string, change func(*Config) error) (Config, error) {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return cfg, err
+	}
+	if err := change(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := cfg.save(path); err != nil {
+		return cfg, fmt.Errorf("can't save settings: %w", err)
+	}
+	return cfg, nil
+}
+
 // validate checks the server settings. The CLI and the GUI both call it, so
 // a hand-edited config can't slip past rules the Settings dialog enforces.
 func (c Config) validate() error {
@@ -102,13 +119,6 @@ func (c Config) validate() error {
 }
 
 func validPort(p int) bool { return p >= 1 && p <= 65535 }
-
-// clone returns a copy of c that shares no users with it, for changes that
-// only take effect once saved.
-func (c Config) clone() Config {
-	c.Users = slices.Clone(c.Users)
-	return c
-}
 
 func (c Config) listenAddr() string {
 	return net.JoinHostPort(c.ListenIP, strconv.Itoa(c.Port))

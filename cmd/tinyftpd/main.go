@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -69,7 +70,7 @@ func run(path string, args []string) error {
 	case "serve":
 		return serve(path)
 	case "user":
-		return userCmd(path, args[1:])
+		return userCmd(path, args[1:], readPassword)
 	case "tls":
 		if len(args) == 2 && args[1] == "self-signed" {
 			return selfSignCmd(path)
@@ -180,15 +181,10 @@ func localIPs() []string {
 	return ips
 }
 
-func userCmd(path string, args []string) error {
+func userCmd(path string, args []string, readPassword func() (string, error)) error {
 	if len(args) == 0 {
 		return errors.New(`expected "user add", "user rm" or "user list"`)
 	}
-	cfg, err := loadConfig(path)
-	if err != nil {
-		return err
-	}
-
 	switch args[0] {
 	case "add":
 		flags := flag.NewFlagSet("user add", flag.ContinueOnError)
@@ -207,21 +203,28 @@ func userCmd(path string, args []string) error {
 			return err
 		}
 		name := flags.Arg(0)
-		if err := cfg.setUser(name, User{Name: name, Root: flags.Arg(1), Start: *start, ReadOnly: *readOnly, Bypass: *bypass}, password); err != nil {
-			return err
-		}
-		return cfg.save(path)
+		_, err = updateConfig(path, func(c *Config) error {
+			return c.setUser(name, User{Name: name, Root: flags.Arg(1), Start: *start, ReadOnly: *readOnly, Bypass: *bypass}, password)
+		})
+		return err
 
 	case "rm":
 		if len(args) != 2 {
 			return errors.New("usage: tinyftpd user rm <name>")
 		}
-		if !cfg.removeUser(args[1]) {
-			return fmt.Errorf("no user %q", args[1])
-		}
-		return cfg.save(path)
+		_, err := updateConfig(path, func(c *Config) error {
+			if !c.removeUser(args[1]) {
+				return fmt.Errorf("no user %q", args[1])
+			}
+			return nil
+		})
+		return err
 
 	case "list":
+		cfg, err := loadConfig(path)
+		if err != nil {
+			return err
+		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "USER\tFOLDER\tSTART\tACCESS")
 		for _, u := range cfg.Users {
@@ -234,21 +237,18 @@ func userCmd(path string, args []string) error {
 
 // selfSignCmd creates a self-signed certificate and turns TLS on with it.
 func selfSignCmd(path string) error {
-	cfg, err := loadConfig(path)
-	if err != nil {
+	var cert *x509.Certificate
+	cfg, err := updateConfig(path, func(c *Config) (err error) {
+		c.TLS = true
+		c.TLSCert, c.TLSKey, cert, err = selfSign(filepath.Dir(path))
 		return err
-	}
-	certPath, keyPath, cert, err := selfSign(filepath.Dir(path))
+	})
 	if err != nil {
-		return err
-	}
-	cfg.TLS, cfg.TLSCert, cfg.TLSKey = true, certPath, keyPath
-	if err := cfg.save(path); err != nil {
 		return err
 	}
 	fmt.Printf("TLS is on with a self-signed certificate, valid until %s:\n  %s\n  %s\n"+
 		"Clients will ask you to trust it. Check its SHA-256 fingerprint is\n  %s\n",
-		cert.NotAfter.Format(time.DateOnly), certPath, keyPath, certFingerprint(cert.Raw))
+		cert.NotAfter.Format(time.DateOnly), cfg.TLSCert, cfg.TLSKey, certFingerprint(cert.Raw))
 	return nil
 }
 

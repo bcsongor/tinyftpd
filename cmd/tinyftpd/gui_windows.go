@@ -138,7 +138,8 @@ var logDialog = dialog{
 // needs no locking.
 type app struct {
 	path         string
-	cfg          Config
+	cfg          Config             // as last read or saved; change it with setConfig
+	main         uintptr            // the main window
 	ips          []string           // listen addresses in the dropdown; "" means all
 	stop         context.CancelFunc // stops the servers; nil once asked to
 	done         chan error         // the servers' result; nil once they've stopped
@@ -173,6 +174,7 @@ func runGUI(path string) error {
 func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmInitDialog:
+		a.main = dlg
 		setIcon(dlg)
 		a.ips = append([]string{""}, localIPs()...)
 		// Keep a saved address that's currently missing, e.g. a VPN that's down.
@@ -190,7 +192,7 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 		lvAddColumn(lv, 0, "User", dluToPx(dlg, 40))
 		lvAddColumn(lv, 1, "Folder", dluToPx(dlg, 86))
 		lvAddColumn(lv, 2, "Access", dluToPx(dlg, 56))
-		a.refresh(dlg)
+		a.setConfig(a.cfg)
 		a.showStatus(dlg)
 		return 1
 
@@ -219,6 +221,8 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 			d := settingsDialog
 			if a.done != nil {
 				d.title = "Settings (running, stop the server to change them)"
+			} else if !a.reload(dlg) {
+				break
 			}
 			d.run(dlg, a.settingsProc)
 		}
@@ -259,22 +263,23 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 	return 0
 }
 
-// start saves the address and port, then starts the servers. A goroutine
-// waits for them and posts wmServerDone once they've stopped, whether asked
-// to or not.
+// start saves the address and port if they changed, then starts the servers
+// with the config as it is on disk. A goroutine waits for them and posts
+// wmServerDone once they've stopped, whether asked to or not.
 func (a *app) start(dlg uintptr) {
 	port, err := strconv.Atoi(text(dlg, idPort))
 	if err != nil {
 		messageBox(dlg, "The port must be a number.", mbIconError)
 		return
 	}
-	cfg := a.cfg
-	cfg.Port, cfg.ListenIP = port, a.ips[max(cbSelected(item(dlg, idListen)), 0)]
-	if err := cfg.validate(); err != nil {
-		messageBox(dlg, err.Error(), mbIconError)
+	ip := a.ips[max(cbSelected(item(dlg, idListen)), 0)]
+	if !a.reload(dlg) {
 		return
 	}
-	if (cfg.Port != a.cfg.Port || cfg.ListenIP != a.cfg.ListenIP) && !a.commit(dlg, cfg) {
+	if (port != a.cfg.Port || ip != a.cfg.ListenIP) && !a.commit(dlg, func(c *Config) error {
+		c.Port, c.ListenIP = port, ip
+		return c.validate()
+	}) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -311,22 +316,37 @@ func (a *app) showStatus(dlg uintptr) {
 	}
 }
 
-func (a *app) refresh(dlg uintptr) {
-	rows := make([][]string, len(a.cfg.Users))
-	for i, u := range a.cfg.Users {
+// setConfig makes cfg the GUI's and lists its users, so a selected row is
+// always the user at that index.
+func (a *app) setConfig(cfg Config) {
+	a.cfg = cfg
+	rows := make([][]string, len(cfg.Users))
+	for i, u := range cfg.Users {
 		rows[i] = []string{u.Name, u.Root, access(u)}
 	}
-	lvSetRows(item(dlg, idUsers), rows)
+	lvSetRows(item(a.main, idUsers), rows)
 }
 
-// commit saves cfg and only then makes it the GUI's, so a failed save never
-// leaves the window showing settings the server doesn't have.
-func (a *app) commit(dlg uintptr, cfg Config) bool {
-	if err := cfg.save(a.path); err != nil {
-		messageBox(dlg, "Can't save settings:\n"+err.Error(), mbIconError)
+// reload picks up changes made to the config file outside the GUI.
+func (a *app) reload(dlg uintptr) bool {
+	cfg, err := loadConfig(a.path)
+	if err != nil {
+		messageBox(dlg, err.Error(), mbIconError)
 		return false
 	}
-	a.cfg = cfg
+	a.setConfig(cfg)
+	return true
+}
+
+// commit saves a change and only then makes it the GUI's, so a failed save
+// never leaves the window showing settings the server doesn't have.
+func (a *app) commit(dlg uintptr, change func(*Config) error) bool {
+	cfg, err := updateConfig(a.path, change)
+	if err != nil {
+		messageBox(dlg, err.Error(), mbIconError)
+		return false
+	}
+	a.setConfig(cfg)
 	return true
 }
 
@@ -337,9 +357,7 @@ func (a *app) editUser(dlg uintptr, i int) {
 	if i >= 0 {
 		d.title = "Edit user"
 	}
-	if d.run(dlg, a.userProc) == idOK {
-		a.refresh(dlg)
-	}
+	d.run(dlg, a.userProc)
 }
 
 func (a *app) removeUser(dlg uintptr) {
@@ -351,11 +369,10 @@ func (a *app) removeUser(dlg uintptr) {
 	if messageBox(dlg, fmt.Sprintf("Remove user %q?", name), mbYesNo|mbIconQuestion) != idYes {
 		return
 	}
-	cfg := a.cfg.clone()
-	cfg.removeUser(name)
-	if a.commit(dlg, cfg) {
-		a.refresh(dlg)
-	}
+	a.commit(dlg, func(c *Config) error {
+		c.removeUser(name)
+		return nil
+	})
 }
 
 func (a *app) settingsDialogProc(dlg, msg, wp, lp uintptr) uintptr {
@@ -368,7 +385,7 @@ func (a *app) settingsDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 		setChecked(dlg, idPostQuantum, a.cfg.TLSPQ)
 		setText(dlg, idCert, a.cfg.TLSCert)
 		setText(dlg, idKey, a.cfg.TLSKey)
-		// While the server runs, show what it started with, greyed out.
+		// The server only reads these when it starts.
 		if a.done != nil {
 			for _, id := range []uint16{idMaxConns, idWeb, idWebPort, idTLS, idPostQuantum, idCert, idCertBrowse, idKey, idKeyBrowse, idSelfSign, idOK} {
 				enable(dlg, id, false)
@@ -426,30 +443,29 @@ func (a *app) submitSettings(dlg uintptr) {
 	if a.done != nil { // read-only while the server runs
 		return
 	}
-	cfg := a.cfg
-	var err error
-	if cfg.MaxConns, err = strconv.Atoi(text(dlg, idMaxConns)); err != nil {
+	maxConns, err := strconv.Atoi(text(dlg, idMaxConns))
+	if err != nil {
 		messageBox(dlg, "Maximum connections must be a number, 0 for no limit.", mbIconError)
 		return
 	}
-	if cfg.WebPort, err = strconv.Atoi(text(dlg, idWebPort)); err != nil {
+	webPort, err := strconv.Atoi(text(dlg, idWebPort))
+	if err != nil {
 		messageBox(dlg, "The web port must be a number.", mbIconError)
 		return
 	}
-	cfg.Web = checked(dlg, idWeb)
-	cfg.TLS = checked(dlg, idTLS)
-	cfg.TLSPQ = checked(dlg, idPostQuantum)
-	cfg.TLSCert = strings.TrimSpace(text(dlg, idCert))
-	cfg.TLSKey = strings.TrimSpace(text(dlg, idKey))
-	if err := cfg.validate(); err != nil {
-		messageBox(dlg, err.Error(), mbIconError)
-		return
-	}
-	if _, err := cfg.tlsConfig(); err != nil {
-		messageBox(dlg, err.Error(), mbIconError)
-		return
-	}
-	if a.commit(dlg, cfg) {
+	if a.commit(dlg, func(c *Config) error {
+		c.MaxConns, c.WebPort = maxConns, webPort
+		c.Web = checked(dlg, idWeb)
+		c.TLS = checked(dlg, idTLS)
+		c.TLSPQ = checked(dlg, idPostQuantum)
+		c.TLSCert = strings.TrimSpace(text(dlg, idCert))
+		c.TLSKey = strings.TrimSpace(text(dlg, idKey))
+		if err := c.validate(); err != nil {
+			return err
+		}
+		_, err := c.tlsConfig()
+		return err
+	}) {
 		endDialog(dlg, idOK)
 	}
 }
@@ -532,12 +548,8 @@ func (a *app) submitUser(dlg uintptr) {
 		old = a.cfg.Users[a.editing].Name
 	}
 	u := User{Name: text(dlg, idName), Root: text(dlg, idFolder), Start: text(dlg, idStart), ReadOnly: checked(dlg, idReadOnly), Bypass: checked(dlg, idBypass)}
-	cfg := a.cfg.clone()
-	if err := cfg.setUser(old, u, text(dlg, idPassword)); err != nil {
-		messageBox(dlg, err.Error(), mbIconError)
-		return
-	}
-	if a.commit(dlg, cfg) {
+	password := text(dlg, idPassword)
+	if a.commit(dlg, func(c *Config) error { return c.setUser(old, u, password) }) {
 		endDialog(dlg, idOK)
 	}
 }
