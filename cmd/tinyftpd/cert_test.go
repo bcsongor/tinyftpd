@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -61,6 +62,16 @@ func TestSelfSign(t *testing.T) {
 		t.Fatal("returned certificate differs from the file")
 	}
 
+	// Apple clients refuse certificates that last longer or lack serverAuth.
+	if got := cert.NotAfter.Sub(cert.NotBefore); got > 825*24*time.Hour {
+		t.Errorf("valid for %v, want at most 825 days", got)
+	}
+	if !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) {
+		t.Errorf("extended key usage %v, want serverAuth only", cert.ExtKeyUsage)
+	}
+	if cert.KeyUsage != x509.KeyUsageDigitalSignature {
+		t.Errorf("key usage %v, want digitalSignature only", cert.KeyUsage)
+	}
 	if !cert.BasicConstraintsValid || cert.IsCA {
 		t.Error("want basic constraints CA:FALSE")
 	}

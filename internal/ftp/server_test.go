@@ -139,6 +139,38 @@ func TestFileOperations(t *testing.T) {
 	}
 }
 
+func TestConcurrentTransfers(t *testing.T) {
+	addr, root := start(t)
+	// The group returns once all its parallel subtests finish.
+	t.Run("group", func(t *testing.T) {
+		for i := range 8 {
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				data := make([]byte, 4<<20)
+				mrand.NewChaCha8([32]byte{byte(i)}).Read(data)
+				name := fmt.Sprintf("file-%d.bin", i)
+
+				c := login(t, addr, "rw")
+				must(t, c.Stor(name, bytes.NewReader(data)))
+				r, err := c.Retr(name)
+				must(t, err)
+				got, err := io.ReadAll(r)
+				r.Close()
+				must(t, err)
+				if !bytes.Equal(got, data) {
+					t.Fatal("downloaded file differs")
+				}
+			})
+		}
+	})
+
+	entries, err := os.ReadDir(root)
+	must(t, err)
+	if len(entries) != 8 {
+		t.Fatalf("got %d files, want 8", len(entries))
+	}
+}
+
 func TestStartFolder(t *testing.T) {
 	startIn := func(dir string) func(*Server) {
 		return func(s *Server) {
@@ -157,8 +189,8 @@ func TestStartFolder(t *testing.T) {
 	if dir, _ := c.CurrentDir(); dir != "/photos/2026" {
 		t.Fatalf("started in %q", dir)
 	}
-	// Still jailed to the root, not the start folder.
-	must(t, c.ChangeDir("/"))
+	// Still jailed to the root, not the start folder, so its parent is in reach.
+	must(t, c.ChangeDir("/photos"))
 
 	// A start folder that's gone falls back to the root.
 	addr, _ = start(t, startIn("/missing"))
@@ -365,6 +397,9 @@ func TestChecksums(t *testing.T) {
 func TestAVBL(t *testing.T) {
 	addr, _ := start(t)
 	c := rawLogin(t, addr, "rw")
+	if !strings.Contains(expect(t, c, "FEAT", 211), "AVBL") {
+		t.Error("FEAT doesn't list AVBL")
+	}
 	if n, err := strconv.ParseUint(expect(t, c, "AVBL", 213), 10, 64); err != nil || n == 0 {
 		t.Errorf("AVBL = %d, %v", n, err)
 	}
