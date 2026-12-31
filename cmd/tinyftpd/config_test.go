@@ -86,6 +86,31 @@ func TestSaveKeepsMode(t *testing.T) {
 	}
 }
 
+// Adding a user waits for a password, and the config can change meanwhile.
+func TestUserAddKeepsOtherChanges(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tinyftpd.json")
+	must(t, Config{Users: []User{{Name: "bob"}, {Name: "carol"}}}.save(path))
+
+	must(t, userCmd(path, []string{"add", "alice", dir}, func() (string, error) {
+		must(t, userCmd(path, []string{"rm", "bob"}, nil))
+		must(t, selfSignCmd(path))
+		return "pw", nil
+	}))
+
+	cfg, err := loadConfig(path)
+	must(t, err)
+	if !cfg.TLS {
+		t.Error("TLS was turned off again")
+	}
+	if cfg.find("bob") >= 0 {
+		t.Error("the removed user is back")
+	}
+	if cfg.find("carol") < 0 || cfg.find("alice") < 0 {
+		t.Errorf("users are missing: %+v", cfg.Users)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	ok := Config{Port: 21, WebPort: 8080, MaxConns: 50}
 	if err := ok.validate(); err != nil {
