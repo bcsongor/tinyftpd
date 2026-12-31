@@ -512,7 +512,7 @@ func TestPostQuantumTLS(t *testing.T) {
 	}
 
 	classical := clientTLS.Clone()
-	classical.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+	classical.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521}
 	if _, err := handshake(classical); err == nil {
 		t.Error("a client without post-quantum key exchange got in")
 	}
