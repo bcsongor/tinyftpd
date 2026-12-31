@@ -63,8 +63,8 @@ func TestSelfSign(t *testing.T) {
 	}
 
 	// Apple clients refuse certificates that last longer or lack serverAuth.
-	if got := cert.NotAfter.Sub(cert.NotBefore); got > 825*24*time.Hour {
-		t.Errorf("valid for %v, want at most 825 days", got)
+	if got := cert.NotAfter.Sub(cert.NotBefore); got != 825*24*time.Hour {
+		t.Errorf("valid for %v, want exactly 825 days", got)
 	}
 	if !slices.Equal(cert.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}) {
 		t.Errorf("extended key usage %v, want serverAuth only", cert.ExtKeyUsage)
