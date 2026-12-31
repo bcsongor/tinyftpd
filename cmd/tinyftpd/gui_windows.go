@@ -3,11 +3,13 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -138,7 +140,8 @@ var logDialog = dialog{
 // needs no locking.
 type app struct {
 	path         string
-	cfg          Config             // as last read or saved; change it with setConfig
+	cfg          Config             // the config file as last read, which the windows show
+	running      Config             // what the servers started with
 	main         uintptr            // the main window
 	ips          []string           // listen addresses in the dropdown; "" means all
 	stop         context.CancelFunc // stops the servers; nil once asked to
@@ -177,22 +180,16 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 		a.main = dlg
 		setIcon(dlg)
 		a.ips = append([]string{""}, localIPs()...)
-		// Keep a saved address that's currently missing, e.g. a VPN that's down.
-		if !slices.Contains(a.ips, a.cfg.ListenIP) {
-			a.ips = append(a.ips, a.cfg.ListenIP)
-		}
-		combo := item(dlg, idListen)
 		for _, ip := range a.ips {
-			cbAdd(combo, cmp.Or(ip, "All addresses"))
+			cbAdd(item(dlg, idListen), cmp.Or(ip, "All addresses"))
 		}
-		cbSetSelected(combo, slices.Index(a.ips, a.cfg.ListenIP))
-		setText(dlg, idPort, strconv.Itoa(a.cfg.Port))
 		lv := item(dlg, idUsers)
 		send(lv, lvmSetExStyle, lvsExFullRow, lvsExFullRow)
 		lvAddColumn(lv, 0, "User", dluToPx(dlg, 40))
 		lvAddColumn(lv, 1, "Folder", dluToPx(dlg, 86))
 		lvAddColumn(lv, 2, "Access", dluToPx(dlg, 56))
-		a.setConfig(a.cfg)
+		a.showAddress()
+		a.showUsers()
 		a.showStatus(dlg)
 		return 1
 
@@ -208,9 +205,11 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 			}
 			a.showStatus(dlg)
 		case idAdd:
-			a.editUser(dlg, -1)
+			if a.reload(dlg) {
+				a.editUser(dlg, -1)
+			}
 		case idEdit:
-			if i := lvSelected(item(dlg, idUsers)); i >= 0 {
+			if i := a.selectedUser(); i >= 0 {
 				a.editUser(dlg, i)
 			}
 		case idRemove:
@@ -231,7 +230,7 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 	case wmNotify:
 		h := (*nmhdr)(unsafe.Pointer(lp))
 		if h.idFrom == uintptr(idUsers) && h.code == nmDblClk {
-			if i := lvSelected(h.hwndFrom); i >= 0 {
+			if i := a.selectedUser(); i >= 0 {
 				a.editUser(dlg, i)
 			}
 		}
@@ -273,10 +272,11 @@ func (a *app) start(dlg uintptr) {
 		return
 	}
 	ip := a.ips[max(cbSelected(item(dlg, idListen)), 0)]
+	edited := port != a.cfg.Port || ip != a.cfg.ListenIP
 	if !a.reload(dlg) {
 		return
 	}
-	if (port != a.cfg.Port || ip != a.cfg.ListenIP) && !a.commit(dlg, func(c *Config) error {
+	if edited && !a.commit(dlg, func(c *Config) error {
 		c.Port, c.ListenIP = port, ip
 		return c.validate()
 	}) {
@@ -294,7 +294,7 @@ func (a *app) start(dlg uintptr) {
 		done <- wait()
 		post(dlg, wmServerDone)
 	}()
-	a.stop, a.done = cancel, done
+	a.stop, a.done, a.running = cancel, done, a.cfg
 	slog.Info("Tiny-FTPd is running on " + a.cfg.addresses())
 }
 
@@ -307,7 +307,7 @@ func (a *app) showStatus(dlg uintptr) {
 	switch {
 	case a.stop != nil:
 		setText(dlg, idToggle, "&Stop")
-		setText(dlg, idStatus, "Running on "+a.cfg.addresses())
+		setText(dlg, idStatus, "Running on "+a.running.addresses())
 	case !stopped:
 		setText(dlg, idStatus, "Stopping...")
 	default:
@@ -316,38 +316,83 @@ func (a *app) showStatus(dlg uintptr) {
 	}
 }
 
-// setConfig makes cfg the GUI's and lists its users, so a selected row is
-// always the user at that index.
-func (a *app) setConfig(cfg Config) {
-	a.cfg = cfg
-	rows := make([][]string, len(cfg.Users))
-	for i, u := range cfg.Users {
+// showAddress puts the address and port in the main window.
+func (a *app) showAddress() {
+	combo := item(a.main, idListen)
+	// Keep a saved address that's currently missing, e.g. a VPN that's down.
+	if !slices.Contains(a.ips, a.cfg.ListenIP) {
+		a.ips = append(a.ips, a.cfg.ListenIP)
+		cbAdd(combo, a.cfg.ListenIP)
+	}
+	cbSetSelected(combo, slices.Index(a.ips, a.cfg.ListenIP))
+	setText(a.main, idPort, strconv.Itoa(a.cfg.Port))
+}
+
+func (a *app) showUsers() {
+	rows := make([][]string, len(a.cfg.Users))
+	for i, u := range a.cfg.Users {
 		rows[i] = []string{u.Name, u.Root, access(u)}
 	}
 	lvSetRows(item(a.main, idUsers), rows)
 }
 
-// reload picks up changes made to the config file outside the GUI.
+// selectedUser returns the index of the selected user in the latest config,
+// or -1.
+func (a *app) selectedUser() int {
+	i := lvSelected(item(a.main, idUsers))
+	if i < 0 {
+		return -1
+	}
+	name := a.cfg.Users[i].Name
+	if !a.reload(a.main) {
+		return -1
+	}
+	return a.cfg.find(name)
+}
+
+// reload picks up changes to the config file and shows them.
 func (a *app) reload(dlg uintptr) bool {
 	cfg, err := loadConfig(a.path)
 	if err != nil {
 		messageBox(dlg, err.Error(), mbIconError)
 		return false
 	}
-	a.setConfig(cfg)
+	old := a.cfg
+	a.cfg = cfg
+	if cfg.Port != old.Port || cfg.ListenIP != old.ListenIP {
+		a.showAddress()
+	}
+	if !slices.Equal(cfg.Users, old.Users) { // redrawing drops the selection
+		a.showUsers()
+	}
 	return true
 }
 
-// commit saves a change and only then makes it the GUI's, so a failed save
-// never leaves the window showing settings the server doesn't have.
+var errConfigChanged = errors.New("config file changed")
+
+// commit saves a change made in dlg. If the config file no longer matches
+// what dlg was filled in from, saving could undo the other change, so it
+// closes the dialog instead.
 func (a *app) commit(dlg uintptr, change func(*Config) error) bool {
-	cfg, err := updateConfig(a.path, change)
-	if err != nil {
+	_, err := updateConfig(a.path, func(c *Config) error {
+		if !reflect.DeepEqual(*c, a.cfg) {
+			return errConfigChanged
+		}
+		return change(c)
+	})
+	switch {
+	case errors.Is(err, errConfigChanged):
+		messageBox(dlg, "The settings were changed outside this window, so nothing was saved.\n\nThe latest ones are loaded now. Please try again.", mbIconWarning)
+		a.reload(dlg)
+		if dlg != a.main {
+			endDialog(dlg, idCancel)
+		}
+		return false
+	case err != nil:
 		messageBox(dlg, err.Error(), mbIconError)
 		return false
 	}
-	a.setConfig(cfg)
-	return true
+	return a.reload(dlg)
 }
 
 func (a *app) editUser(dlg uintptr, i int) {
@@ -361,7 +406,7 @@ func (a *app) editUser(dlg uintptr, i int) {
 }
 
 func (a *app) removeUser(dlg uintptr) {
-	i := lvSelected(item(dlg, idUsers))
+	i := a.selectedUser()
 	if i < 0 {
 		return
 	}
@@ -378,14 +423,18 @@ func (a *app) removeUser(dlg uintptr) {
 func (a *app) settingsDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 	switch msg {
 	case wmInitDialog:
-		setText(dlg, idMaxConns, strconv.Itoa(a.cfg.MaxConns))
-		setChecked(dlg, idWeb, a.cfg.Web)
-		setText(dlg, idWebPort, strconv.Itoa(a.cfg.WebPort))
-		setChecked(dlg, idTLS, a.cfg.TLS)
-		setChecked(dlg, idPostQuantum, a.cfg.TLSPQ)
-		setText(dlg, idCert, a.cfg.TLSCert)
-		setText(dlg, idKey, a.cfg.TLSKey)
-		// The server only reads these when it starts.
+		cfg := a.cfg
+		if a.done != nil {
+			cfg = a.running
+		}
+		setText(dlg, idMaxConns, strconv.Itoa(cfg.MaxConns))
+		setChecked(dlg, idWeb, cfg.Web)
+		setText(dlg, idWebPort, strconv.Itoa(cfg.WebPort))
+		setChecked(dlg, idTLS, cfg.TLS)
+		setChecked(dlg, idPostQuantum, cfg.TLSPQ)
+		setText(dlg, idCert, cfg.TLSCert)
+		setText(dlg, idKey, cfg.TLSKey)
+		// While the server runs, show what it started with, greyed out.
 		if a.done != nil {
 			for _, id := range []uint16{idMaxConns, idWeb, idWebPort, idTLS, idPostQuantum, idCert, idCertBrowse, idKey, idKeyBrowse, idSelfSign, idOK} {
 				enable(dlg, id, false)
