@@ -198,6 +198,9 @@ func userCmd(path string, args []string, readPassword func() (string, error)) er
 		if flags.NArg() != 2 {
 			return errors.New("usage: tinyftpd user add [-readonly] [-bypass-limit] [-start folder] <name> <folder>")
 		}
+		if _, err := loadConfig(path); err != nil {
+			return err // before asking for a password it can't save
+		}
 		password, err := readPassword()
 		if err != nil {
 			return err

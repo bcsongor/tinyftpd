@@ -275,19 +275,16 @@ func (a *app) start(dlg uintptr) {
 		return
 	}
 	ip := a.ips[max(cbSelected(item(dlg, idListen)), 0)]
-	portEdited, ipEdited := port != a.cfg.Port, ip != a.cfg.ListenIP
-	if !a.reload(dlg) {
-		return
+	var ready bool
+	if port != a.cfg.Port || ip != a.cfg.ListenIP {
+		ready = a.commit(dlg, func(c *Config) error {
+			c.Port, c.ListenIP = port, ip
+			return c.validate()
+		})
+	} else {
+		ready = a.reload(dlg)
 	}
-	if (portEdited || ipEdited) && !a.commit(dlg, func(c *Config) error {
-		if portEdited {
-			c.Port = port
-		}
-		if ipEdited {
-			c.ListenIP = ip
-		}
-		return c.validate()
-	}) {
+	if !ready {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
