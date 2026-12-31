@@ -188,7 +188,8 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 		lvAddColumn(lv, 0, "User", dluToPx(dlg, 40))
 		lvAddColumn(lv, 1, "Folder", dluToPx(dlg, 86))
 		lvAddColumn(lv, 2, "Access", dluToPx(dlg, 56))
-		a.showAddress()
+		a.showListenIP()
+		a.showPort()
 		a.showUsers()
 		a.showStatus(dlg)
 		return 1
@@ -243,6 +244,8 @@ func (a *app) mainDialogProc(dlg, msg, wp, lp uintptr) uintptr {
 			a.stop()
 			a.stop = nil
 		}
+		a.showListenIP()
+		a.showPort()
 		a.showStatus(dlg)
 		if stoppedItself && err != nil {
 			slog.Error("Tiny-FTPd stopped", "err", err)
@@ -272,12 +275,17 @@ func (a *app) start(dlg uintptr) {
 		return
 	}
 	ip := a.ips[max(cbSelected(item(dlg, idListen)), 0)]
-	edited := port != a.cfg.Port || ip != a.cfg.ListenIP
+	portEdited, ipEdited := port != a.cfg.Port, ip != a.cfg.ListenIP
 	if !a.reload(dlg) {
 		return
 	}
-	if edited && !a.commit(dlg, func(c *Config) error {
-		c.Port, c.ListenIP = port, ip
+	if (portEdited || ipEdited) && !a.commit(dlg, func(c *Config) error {
+		if portEdited {
+			c.Port = port
+		}
+		if ipEdited {
+			c.ListenIP = ip
+		}
 		return c.validate()
 	}) {
 		return
@@ -316,8 +324,9 @@ func (a *app) showStatus(dlg uintptr) {
 	}
 }
 
-// showAddress puts the address and port in the main window.
-func (a *app) showAddress() {
+func (a *app) showPort() { setText(a.main, idPort, strconv.Itoa(a.cfg.Port)) }
+
+func (a *app) showListenIP() {
 	combo := item(a.main, idListen)
 	// Keep a saved address that's currently missing, e.g. a VPN that's down.
 	if !slices.Contains(a.ips, a.cfg.ListenIP) {
@@ -325,7 +334,6 @@ func (a *app) showAddress() {
 		cbAdd(combo, a.cfg.ListenIP)
 	}
 	cbSetSelected(combo, slices.Index(a.ips, a.cfg.ListenIP))
-	setText(a.main, idPort, strconv.Itoa(a.cfg.Port))
 }
 
 func (a *app) showUsers() {
@@ -350,7 +358,9 @@ func (a *app) selectedUser() int {
 	return a.cfg.find(name)
 }
 
-// reload picks up changes to the config file and shows them.
+// reload picks up changes to the config file and shows them. It leaves
+// controls without a change alone, to keep what's typed or selected there.
+// The address and port stay at what the server is using until it stops.
 func (a *app) reload(dlg uintptr) bool {
 	cfg, err := loadConfig(a.path)
 	if err != nil {
@@ -359,10 +369,13 @@ func (a *app) reload(dlg uintptr) bool {
 	}
 	old := a.cfg
 	a.cfg = cfg
-	if cfg.Port != old.Port || cfg.ListenIP != old.ListenIP {
-		a.showAddress()
+	if a.done == nil && cfg.ListenIP != old.ListenIP {
+		a.showListenIP()
 	}
-	if !slices.Equal(cfg.Users, old.Users) { // redrawing drops the selection
+	if a.done == nil && cfg.Port != old.Port {
+		a.showPort()
+	}
+	if !slices.Equal(cfg.Users, old.Users) {
 		a.showUsers()
 	}
 	return true
